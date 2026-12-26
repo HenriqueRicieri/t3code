@@ -162,24 +162,40 @@ function ChatContextHudInner({
           }
         >
           {context ? (
-            <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-              <HudProgressRing
-                percent={context.displayPercent}
-                tone={context.tone}
-                size={14}
-                tickPercent={context.compactTickPercent}
-              />
-              <span className="text-muted-foreground">
+            <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+              <span className="text-2xs font-medium text-muted-foreground">
                 <T>Contexto</T>
               </span>
-              <span className={cn("font-semibold tabular-nums", hudToneTextClass(context.tone))}>
+              <span
+                className={cn("text-xs font-semibold tabular-nums", hudToneTextClass(context.tone))}
+              >
                 {context.displayPercent !== null
                   ? formatPercentPt(context.displayPercent)
                   : formatTokensPt(context.usedTokens)}
               </span>
+              <span className="relative h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-foreground/12">
+                {contextBarFill > 0 ? (
+                  <span
+                    className={cn(
+                      "block h-full rounded-full transition-[width] duration-150 ease-out motion-reduce:transition-none",
+                      hudToneBgClass(context.tone),
+                    )}
+                    style={{ width: `${contextBarFill}%` }}
+                  />
+                ) : null}
+                {context.compactTickPercent !== null ? (
+                  <span
+                    aria-hidden
+                    className="absolute -inset-y-px w-0.5 -translate-x-1/2 rounded-full bg-foreground/85"
+                    style={{
+                      left: `clamp(1px, ${context.compactTickPercent}%, calc(100% - 1px))`,
+                    }}
+                  />
+                ) : null}
+              </span>
               {context.maxTokens !== null ? (
                 <span className="text-2xs tabular-nums text-muted-foreground">
-                  {formatTokensPt(context.usedTokens)}/{formatTokensPt(context.maxTokens)}
+                  {formatTokensPt(context.usedTokens)} / {formatTokensPt(context.maxTokens)}
                 </span>
               ) : null}
               {context.compactAt !== null ? (

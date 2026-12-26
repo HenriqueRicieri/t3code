@@ -445,7 +445,10 @@ describe("deriveAllProviderHudGroups", () => {
         usageLimits: {
           checkedAt: "2026-12-26T17:59:00.000Z",
           credentialFingerprint: "fp-codex-1",
-          windows: [makeWindow({ id: "primary", kind: "session", label: "5h", usedPercent: 25 })],
+          windows: [
+            makeWindow({ id: "primary", kind: "session", label: "Session", usedPercent: 25 }),
+            makeWindow({ id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 47 }),
+          ],
         },
       }),
       providerWithLimits(agyId, AGY_DRIVER, {
@@ -462,8 +465,20 @@ describe("deriveAllProviderHudGroups", () => {
           checkedAt: "2026-12-26T17:59:00.000Z",
           credentialFingerprint: "fp-agy-1",
           windows: [
-            makeWindow({ id: "3p-5h", kind: "session", label: "3p 5h", usedPercent: 12 }),
-            makeWindow({ id: "gemini-5h", kind: "session", label: "Gemini 5h", usedPercent: 55 }),
+            makeWindow({ id: "gemini-5h", kind: "session", label: "Session", usedPercent: 55 }),
+            makeWindow({ id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 28 }),
+            makeWindow({
+              id: "3p-5h",
+              kind: "session",
+              label: "Claude and GPT session",
+              usedPercent: 12,
+            }),
+            makeWindow({
+              id: "3p-weekly",
+              kind: "weekly",
+              label: "Claude and GPT weekly",
+              usedPercent: 9,
+            }),
           ],
         },
       }),
@@ -493,9 +508,29 @@ describe("deriveAllProviderHudGroups", () => {
       false,
       true,
     ]);
+    expect(result.barGroups[0]?.sections).toHaveLength(1);
+    expect(result.barGroups[0]?.sections[0]?.title).toBeNull();
+    expect(result.barGroups[1]?.sections).toHaveLength(1);
+    expect(result.barGroups[1]?.sections[0]?.limits.map((limit) => limit.shortLabel)).toEqual([
+      "5h",
+      "7d",
+    ]);
+    expect(result.barGroups[2]?.sections.map((section) => section.key)).toEqual(["gemini", "3p"]);
+    expect(result.barGroups[2]?.sections.map((section) => section.isActiveFamily)).toEqual([
+      true,
+      false,
+    ]);
+    expect(result.barGroups[2]?.sections[0]?.limits.map((limit) => limit.shortLabel)).toEqual([
+      "5h",
+      "7d",
+    ]);
+    expect(result.barGroups[2]?.sections[1]?.limits.map((limit) => limit.shortLabel)).toEqual([
+      "5h",
+      "7d",
+    ]);
     expect(result.barGroups[2]?.primaryLimits.map((limit) => limit.id)).toEqual([
       "gemini-5h",
-      "3p-5h",
+      "gemini-weekly",
     ]);
     expect(result.unavailableGroups.map((group) => group.instanceId)).toEqual([apiOnlyId]);
     expect(result.unavailableGroups[0]?.notice).toBe("Sem assinatura");

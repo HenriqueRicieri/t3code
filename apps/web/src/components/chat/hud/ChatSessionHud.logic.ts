@@ -250,19 +250,23 @@ function cleanWindowShortLabel(
   if (id === "five_hour") return "5h";
   if (id === "seven_day") return "7d";
   if (id === "monthly_spend") return mSource(msg("Extra"));
-  if (driver === "antigravity") {
-    if (id.startsWith("gemini-")) return mSource(msg("Gemini"));
-    if (id.startsWith("3p-")) return mSource(msg("Claude/GPT"));
-  }
   if (id === "totalPercentUsed") return mSource(msg("Total"));
   if (id === "autoPercentUsed") return "Cursor";
   if (id === "apiPercentUsed") return "3p";
   const trimmed = label.trim();
-  if (trimmed.length > 0 && trimmed.length <= 12) return trimmed;
+  if (driver === "claudeAgent" && id.startsWith("seven_day_")) {
+    return trimmed.slice(0, 10) || "7d";
+  }
+  if (driver === "codex" || driver === "antigravity" || driver === "claudeAgent") {
+    if (kind === "session") return "5h";
+    if (kind === "weekly") return "7d";
+    if (kind === "monthly") return mSource(msg("Mês"));
+  }
+  if (trimmed.length > 0 && trimmed.length <= 10) return trimmed;
   if (kind === "session") return "5h";
   if (kind === "weekly") return "7d";
   if (kind === "monthly") return mSource(msg("Mês"));
-  return trimmed.slice(0, 12) || mSource(msg("Limite"));
+  return trimmed.slice(0, 10) || mSource(msg("Limite"));
 }
 
 function computeExhaustionEtaMs(input: {
@@ -721,6 +725,13 @@ export function hudToneBgClass(tone: HudTone): string {
   }
 }
 
+export interface HudProviderSection {
+  readonly key: string;
+  readonly title: string | null;
+  readonly isActiveFamily: boolean;
+  readonly limits: readonly HudLimitItem[];
+}
+
 export interface HudProviderGroup {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
@@ -729,6 +740,7 @@ export interface HudProviderGroup {
   readonly isActiveThreadProvider: boolean;
   readonly allLimits: readonly HudLimitItem[];
   readonly primaryLimits: readonly HudLimitItem[];
+  readonly sections: readonly HudProviderSection[];
   readonly needsUsageAccess: boolean;
   readonly notice: string | null;
   readonly resetCredits: ServerProviderResetCredits | null;
@@ -771,6 +783,79 @@ function worstToneOf(items: readonly HudLimitItem[]): HudTone {
   if (items.some((item) => item.tone === "error")) return "error";
   if (items.some((item) => item.tone === "warning")) return "warning";
   return "ok";
+}
+
+function buildProviderSections(input: {
+  readonly provider: ServerProvider;
+  readonly allLimits: readonly HudLimitItem[];
+  readonly primaryLimits: readonly HudLimitItem[];
+  readonly isActive: boolean;
+  readonly modelForProvider: string | null;
+}): readonly HudProviderSection[] {
+  if (input.provider.driver !== "antigravity") {
+    return input.primaryLimits.length > 0
+      ? [
+          {
+            key: "default",
+            title: null,
+            isActiveFamily: input.isActive,
+            limits: input.primaryLimits,
+          },
+        ]
+      : [];
+  }
+
+  const family = antigravityFamily(input.provider, input.modelForProvider);
+  const geminiItems = input.allLimits.filter((item) => item.id.startsWith("gemini-"));
+  const threePItems = input.allLimits.filter((item) => item.id.startsWith("3p-"));
+  const otherItems = input.allLimits.filter(
+    (item) => !item.id.startsWith("gemini-") && !item.id.startsWith("3p-"),
+  );
+
+  const sections: HudProviderSection[] = [];
+  if (geminiItems.length > 0) {
+    sections.push({
+      key: "gemini",
+      title: mSource(msg("Gemini")),
+      isActiveFamily: input.isActive && family === "gemini",
+      limits: selectPrimaryHudLimits(
+        geminiItems,
+        input.provider.driver,
+        input.modelForProvider,
+        2,
+        input.provider,
+      ),
+    });
+  }
+  if (threePItems.length > 0) {
+    sections.push({
+      key: "3p",
+      title: mSource(msg("Claude/GPT")),
+      isActiveFamily: input.isActive && family === "3p",
+      limits: selectPrimaryHudLimits(
+        threePItems,
+        input.provider.driver,
+        input.modelForProvider,
+        2,
+        input.provider,
+      ),
+    });
+  }
+  if (otherItems.length > 0) {
+    sections.push({
+      key: "other",
+      title: null,
+      isActiveFamily: false,
+      limits: selectPrimaryHudLimits(
+        otherItems,
+        input.provider.driver,
+        input.modelForProvider,
+        2,
+        input.provider,
+      ),
+    });
+  }
+  return sections;
 }
 
 export function deriveAllProviderHudGroups(input: {
@@ -832,6 +917,13 @@ export function deriveAllProviderHudGroups(input: {
       isActiveThreadProvider: isActive,
       allLimits,
       primaryLimits,
+      sections: buildProviderSections({
+        provider,
+        allLimits,
+        primaryLimits,
+        isActive,
+        modelForProvider,
+      }),
       needsUsageAccess,
       notice,
       resetCredits,

@@ -9,7 +9,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { limitsNotice, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, ShieldCheckIcon, TrendingUpIcon } from "lucide-react";
-import { useState } from "react";
+import { Fragment, useRef, useState } from "react";
 
 import { useNowMinute } from "../../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../../hooks/useSettings";
@@ -18,7 +18,7 @@ import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../../state/server
 import { useEnvironmentScope } from "../../../state/session";
 import { formatUpcomingTimestamp } from "../../../timestampFormat";
 import { Button } from "../../ui/button";
-import { Popover, PopoverPopup, PopoverTrigger } from "../../ui/popover";
+import { Popover, PopoverPopup } from "../../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 import { UsageAccessDialog } from "../../usage/UsageAccessDialog";
 import { ResetCreditDialog, useResetCredit } from "../../usage/UsageLimits";
@@ -36,7 +36,6 @@ import {
 } from "./ChatSessionHud.logic";
 import { HudErrorBoundary } from "./HudErrorBoundary";
 import { toggleHudMode, toggleLimitsCollapsed, useHudPreferences } from "./hudPreferencesStore";
-import { HudProgressRing } from "./HudProgressRing";
 import { HudTodayUsageSection } from "./HudTodayUsageSection";
 
 export interface ChatGlobalLimitsHudProps {
@@ -45,6 +44,61 @@ export interface ChatGlobalLimitsHudProps {
   readonly activeProviderInstanceId: ProviderInstanceId | null;
   readonly activeModel: string | null;
   readonly sources: UsageLimitSourceSnapshots;
+}
+
+function CardWindowRow({ limit }: { readonly limit: HudLimitItem }) {
+  const gt = useGT();
+  const tailText = limit.isReset
+    ? gt`zerou`
+    : limit.estimatedExhaustionMs !== null
+      ? `~${formatSpanPt(limit.estimatedExhaustionMs)}`
+      : limit.resetInMs !== null
+        ? formatSpanPt(limit.resetInMs)
+        : "-";
+  const warn = !limit.isReset && limit.estimatedExhaustionMs !== null;
+
+  return (
+    <div className="grid grid-cols-[minmax(1.5rem,auto)_2.5rem_3.75rem_minmax(2.75rem,auto)] items-center gap-x-2">
+      <span className="truncate text-2xs font-medium text-muted-foreground">
+        {limit.shortLabel}
+      </span>
+      <span
+        className={cn(
+          "text-right text-xs font-semibold tabular-nums",
+          hudToneTextClass(limit.tone),
+        )}
+      >
+        {formatPercentPt(limit.displayPercent)}
+      </span>
+      <span className="relative h-1.5 w-15 overflow-hidden rounded-full bg-foreground/12">
+        {limit.displayPercent > 0 ? (
+          <span
+            className={cn(
+              "block h-full rounded-full transition-[width] duration-150 ease-out motion-reduce:transition-none",
+              hudToneBgClass(limit.tone),
+            )}
+            style={{ width: `${Math.max(0, Math.min(100, limit.displayPercent))}%` }}
+          />
+        ) : null}
+        {limit.paceTickPercent !== null ? (
+          <span
+            aria-hidden
+            className="absolute -inset-y-px w-0.5 -translate-x-1/2 rounded-full bg-foreground/80"
+            style={{ left: `clamp(1px, ${limit.paceTickPercent}%, calc(100% - 1px))` }}
+          />
+        ) : null}
+      </span>
+      <span
+        className={cn(
+          "inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-right text-2xs tabular-nums",
+          warn ? "font-medium text-warning-foreground" : "text-muted-foreground",
+        )}
+      >
+        {warn ? <TrendingUpIcon className="size-3 shrink-0" aria-hidden /> : null}
+        {tailText}
+      </span>
+    </div>
+  );
 }
 
 function LimitPopoverRow({
@@ -216,6 +270,7 @@ function ChatGlobalLimitsHudInner({
   const parsedMinute = Date.parse(`${nowMinute}:00Z`);
   const now = Number.isFinite(parsedMinute) ? parsedMinute : 0;
 
+  const deckRef = useRef<HTMLDivElement | null>(null);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [accessPrompts, setAccessPrompts] = useState<readonly UsageAccessPrompt[] | null>(null);
 
@@ -278,108 +333,158 @@ function ChatGlobalLimitsHudInner({
   return (
     <div
       data-custom-limits-hud="expanded"
-      className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/90 px-3 py-1 sm:px-5"
+      className="shrink-0 border-b border-border/60 bg-background/95 px-3 py-2 sm:px-5"
     >
-      <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-        <PopoverTrigger
-          render={
+      <div className="flex items-start justify-between gap-3">
+        <div ref={deckRef} className="flex min-w-0 flex-1 flex-wrap items-stretch gap-2.5">
+          {barGroups.length === 0 ? (
             <button
               type="button"
-              aria-label={gt`Abrir detalhes de limites de todos os providers`}
-              className="group/limits flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 overflow-x-auto rounded-lg px-1 py-0.5 text-left text-xs outline-none transition-colors [scrollbar-width:none] hover:bg-foreground/[0.03] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-foreground/[0.04] dark:hover:bg-white/[0.04] dark:data-popup-open:bg-white/[0.06] [&::-webkit-scrollbar]:hidden"
-            />
-          }
-        >
-          {barGroups.length === 0 ? (
-            <span className="truncate px-1 text-2xs text-muted-foreground">
+              onClick={() => setPopoverOpen((open) => !open)}
+              className="flex cursor-pointer items-center rounded-xl border border-border/60 bg-card/55 px-3 py-2 text-xs text-muted-foreground outline-none transition-colors hover:border-border hover:bg-card focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
               <T>Sem limites de plano reportados</T>
-            </span>
+            </button>
           ) : (
             barGroups.map((group) => (
-              <span
+              <button
                 key={group.instanceId}
+                type="button"
+                aria-expanded={popoverOpen}
+                aria-label={gt`Abrir detalhes de limites de ${{ provider: group.label }}`}
+                onClick={() => setPopoverOpen((open) => !open)}
                 className={cn(
-                  "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-0.5 transition-colors",
-                  group.isActiveThreadProvider
-                    ? "border-border/85 bg-foreground/[0.05] dark:bg-white/[0.07]"
-                    : "border-border/45 bg-card/55",
+                  "flex cursor-pointer flex-col justify-between gap-1.5 rounded-xl border px-3 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  group.worstTone === "error"
+                    ? "border-error/45 bg-error-surface/35 hover:border-error/65 hover:bg-error-surface/50"
+                    : group.isActiveThreadProvider
+                      ? "border-foreground/22 bg-card hover:border-foreground/35"
+                      : "border-border/65 bg-card/60 hover:border-border hover:bg-card",
                 )}
               >
-                <span className="flex items-center gap-1">
-                  <ProviderInstanceIcon
-                    driverKind={group.driver}
-                    displayName={group.label}
-                    accentColor={group.accentColor}
-                    iconClassName="size-3.5"
-                  />
-                  <span
-                    className={cn(
-                      "text-2xs font-medium",
-                      group.isActiveThreadProvider ? "text-foreground" : "text-muted-foreground",
-                    )}
-                  >
-                    {group.label}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <ProviderInstanceIcon
+                      driverKind={group.driver}
+                      displayName={group.label}
+                      accentColor={group.accentColor}
+                      iconClassName="size-4"
+                    />
+                    <span className="truncate text-xs font-semibold text-foreground">
+                      {group.label}
+                    </span>
                   </span>
-                </span>
+                  {group.isActiveThreadProvider ? (
+                    <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-3xs font-medium text-accent-foreground">
+                      <T>ativo</T>
+                    </span>
+                  ) : group.worstTone === "error" ? (
+                    <span className="shrink-0 rounded-full bg-error-surface px-1.5 py-0.5 text-3xs font-medium text-error-foreground">
+                      <T>limite</T>
+                    </span>
+                  ) : null}
+                </div>
 
-                {group.needsUsageAccess && group.primaryLimits.length === 0 ? (
-                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-3xs font-medium text-muted-foreground">
-                    <T>Liberar</T>
+                {group.needsUsageAccess && group.allLimits.length === 0 ? (
+                  <span className="text-2xs text-muted-foreground">
+                    <T>Liberar leitura de limites</T>
                   </span>
-                ) : (
-                  group.primaryLimits.map((limit, idx) => {
-                    const tailText = limit.isReset
-                      ? gt`zerou`
-                      : limit.estimatedExhaustionMs !== null
-                        ? `~${formatSpanPt(limit.estimatedExhaustionMs)}`
-                        : limit.resetInMs !== null
-                          ? formatSpanPt(limit.resetInMs)
-                          : null;
-                    const warn = !limit.isReset && limit.estimatedExhaustionMs !== null;
-                    return (
-                      <span key={limit.key} className="flex items-center gap-1.5">
-                        {idx > 0 ? <span aria-hidden className="h-3 w-px bg-border/60" /> : null}
-                        <HudProgressRing
-                          percent={limit.displayPercent}
-                          tone={limit.tone}
-                          size={13}
-                          tickPercent={limit.paceTickPercent}
-                        />
-                        <span className="text-2xs text-muted-foreground">{limit.shortLabel}</span>
-                        <span
-                          className={cn(
-                            "text-2xs font-semibold tabular-nums",
-                            hudToneTextClass(limit.tone),
-                          )}
-                        >
-                          {formatPercentPt(limit.displayPercent)}
-                        </span>
-                        {tailText ? (
-                          <span
-                            className={cn(
-                              "inline-flex items-center gap-0.5 text-3xs tabular-nums",
-                              warn
-                                ? "font-medium text-warning-foreground"
-                                : "text-muted-foreground",
-                            )}
-                          >
-                            {warn ? <TrendingUpIcon className="size-2.5" aria-hidden /> : null}
-                            {tailText}
-                          </span>
+                ) : group.sections.length > 1 ? (
+                  <div className="flex items-stretch gap-3">
+                    {group.sections.map((section, idx) => (
+                      <Fragment key={section.key}>
+                        {idx > 0 ? (
+                          <span aria-hidden className="w-px shrink-0 bg-border/60" />
                         ) : null}
-                      </span>
-                    );
-                  })
+                        <div className="flex flex-col gap-1">
+                          {section.title ? (
+                            <span
+                              className={cn(
+                                "text-3xs font-medium",
+                                section.isActiveFamily
+                                  ? "text-foreground"
+                                  : "text-muted-foreground",
+                              )}
+                            >
+                              {section.title}
+                            </span>
+                          ) : null}
+                          <div className="flex flex-col gap-1">
+                            {section.limits.map((limit) => (
+                              <CardWindowRow key={limit.key} limit={limit} />
+                            ))}
+                          </div>
+                        </div>
+                      </Fragment>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1">
+                    {(group.sections[0]?.limits ?? group.primaryLimits).map((limit) => (
+                      <CardWindowRow key={limit.key} limit={limit} />
+                    ))}
+                  </div>
                 )}
-              </span>
+              </button>
             ))
           )}
-        </PopoverTrigger>
+        </div>
 
+        <div className="flex shrink-0 flex-col items-end justify-center gap-1 pt-0.5">
+          <div className="flex items-center gap-1">
+            {pendingAccessGroups.length > 0 && canManageProviders ? (
+              <Button
+                size="micro"
+                variant="outline"
+                onClick={() =>
+                  setAccessPrompts(
+                    pendingAccessGroups.map((group) => toAccessPrompt(environmentId, group)),
+                  )
+                }
+              >
+                <ShieldCheckIcon className="size-3" aria-hidden />
+                <T>Liberar</T>
+              </Button>
+            ) : null}
+
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-pressed={prefs.mode === "remaining"}
+                    aria-label={gt`Modo atual: ${{ mode: modeLabel }}. Clique para alternar`}
+                    onClick={toggleHudMode}
+                    className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border/65 bg-card/80 px-2 text-2xs font-medium tabular-nums text-muted-foreground outline-none transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  />
+                }
+              >
+                {modeLabel}
+              </TooltipTrigger>
+              <TooltipPopup side="bottom">
+                <T>Alternar entre % usado e % livre</T>
+              </TooltipPopup>
+            </Tooltip>
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleLimitsCollapsed}
+            aria-label={gt`Recolher barra de limites`}
+            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronUpIcon className="size-3" aria-hidden />
+            <T>Ocultar</T>
+          </button>
+        </div>
+      </div>
+
+      <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
         <PopoverPopup
+          anchor={deckRef}
           side="bottom"
           align="start"
-          sideOffset={6}
+          sideOffset={8}
           padding="compact"
           className="w-[min(28rem,calc(100vw-2rem))]"
         >
@@ -573,60 +678,6 @@ function ChatGlobalLimitsHudInner({
           </div>
         </PopoverPopup>
       </Popover>
-
-      <div className="flex shrink-0 items-center gap-1">
-        {pendingAccessGroups.length > 0 && canManageProviders ? (
-          <Button
-            size="micro"
-            variant="outline"
-            onClick={() =>
-              setAccessPrompts(
-                pendingAccessGroups.map((group) => toAccessPrompt(environmentId, group)),
-              )
-            }
-          >
-            <ShieldCheckIcon className="size-3" aria-hidden />
-            <T>Liberar</T>
-          </Button>
-        ) : null}
-
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                aria-pressed={prefs.mode === "remaining"}
-                aria-label={gt`Modo atual: ${{ mode: modeLabel }}. Clique para alternar`}
-                onClick={toggleHudMode}
-                className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border/60 bg-background/70 px-1.5 text-2xs font-medium tabular-nums text-muted-foreground outline-none transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
-            }
-          >
-            {modeLabel}
-          </TooltipTrigger>
-          <TooltipPopup side="bottom">
-            <T>Alternar entre % usado e % livre</T>
-          </TooltipPopup>
-        </Tooltip>
-
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="icon-micro"
-                variant="ghost-muted"
-                aria-label={gt`Recolher barra de limites`}
-                onClick={toggleLimitsCollapsed}
-              />
-            }
-          >
-            <ChevronUpIcon className="size-3.5" aria-hidden />
-          </TooltipTrigger>
-          <TooltipPopup side="bottom">
-            <T>Recolher barra de limites</T>
-          </TooltipPopup>
-        </Tooltip>
-      </div>
 
       {accessPrompts !== null && accessPrompts.length > 0 ? (
         <UsageAccessDialog
