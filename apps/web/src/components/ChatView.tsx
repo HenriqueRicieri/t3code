@@ -439,6 +439,8 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
+import { ChatSessionHud } from "./chat/hud/ChatSessionHud";
+import { useHudPreferences } from "./chat/hud/hudPreferencesStore";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
   deriveLatestContextWindowSnapshot,
@@ -1846,6 +1848,8 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
+  const hudPreferences = useHudPreferences();
+  const hudPosition = hudPreferences.position;
   // Of the rows, the snapshot reads only the latest completed compaction.
   const activeContextWindow = deriveLatestContextWindowSnapshot(
     serverCompactionRows,
@@ -4263,6 +4267,20 @@ export default function ChatView(props: ChatViewProps) {
           </header>
         )}
 
+        {embedded || (hudPosition !== "top" && !isDraftHeroState) ? null : (
+          <ChatSessionHud
+            environmentId={detailsEnvironmentId}
+            cwd={activeProject?.workspaceRoot ?? null}
+            providerInstanceId={activeProviderInstanceId}
+            model={activeUsageModel}
+            sources={serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES}
+            contextWindow={activeContextWindow}
+            liveTokenUsage={activeThreadLiveTokenUsage}
+            isWorking={isWorking}
+            position="top"
+          />
+        )}
+
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
             findOptions={{
@@ -4499,6 +4517,19 @@ export default function ChatView(props: ChatViewProps) {
                       threadRef={activeThreadRef}
                       onOpenThread={onOpenRelatedThreadStable}
                     />
+                    {embedded || hudPosition !== "composer" || isDraftHeroState ? null : (
+                      <ChatSessionHud
+                        environmentId={detailsEnvironmentId}
+                        cwd={activeProject?.workspaceRoot ?? null}
+                        providerInstanceId={activeProviderInstanceId}
+                        model={activeUsageModel}
+                        sources={serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES}
+                        contextWindow={activeContextWindow}
+                        liveTokenUsage={activeThreadLiveTokenUsage}
+                        isWorking={isWorking}
+                        position="composer"
+                      />
+                    )}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
