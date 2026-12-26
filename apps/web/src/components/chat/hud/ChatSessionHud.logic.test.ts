@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   clampPercent,
+  deriveAllProviderHudGroups,
   deriveHudContext,
   deriveHudLimits,
   formatPercentPt,
@@ -16,6 +17,7 @@ import {
   safeNonNegInt,
   selectPrimaryHudLimits,
   shortModelLabel,
+  shortProviderLabel,
 } from "./ChatSessionHud.logic";
 
 const NOW = Date.parse("2026-12-26T18:00:00.000Z");
@@ -369,7 +371,7 @@ describe("PT-BR formatters", () => {
 });
 
 describe("hudPreferencesStore", () => {
-  it("persists and toggles mode, position, and collapsed state safely", async () => {
+  it("persists and toggles mode and independent bar collapse states safely", async () => {
     const store = await import("./hudPreferencesStore");
     const { readLocalStorageValue } = await import("../../../hooks/useLocalStorage");
     store.setHudPreferences(store.DEFAULT_HUD_PREFERENCES);
@@ -379,19 +381,170 @@ describe("hudPreferencesStore", () => {
         store.DEFAULT_HUD_PREFERENCES,
         store.HudPreferencesSchema,
       ),
-    ).toEqual({ mode: "used", position: "top", collapsed: false });
+    ).toEqual({ mode: "used", limitsCollapsed: false, contextCollapsed: false });
 
     store.toggleHudMode();
-    store.toggleHudPosition();
-    store.toggleHudCollapsed();
+    store.toggleLimitsCollapsed();
+    store.toggleContextCollapsed();
     expect(
       readLocalStorageValue(
         store.HUD_PREFERENCES_STORAGE_KEY,
         store.DEFAULT_HUD_PREFERENCES,
         store.HudPreferencesSchema,
       ),
-    ).toEqual({ mode: "remaining", position: "composer", collapsed: true });
+    ).toEqual({ mode: "remaining", limitsCollapsed: true, contextCollapsed: true });
 
     store.setHudPreferences(store.DEFAULT_HUD_PREFERENCES);
+  });
+});
+
+describe("deriveAllProviderHudGroups", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const opencodeDriver = ProviderDriverKind.make("opencode");
+  const claudeId = ProviderInstanceId.make("claude-main");
+  const claudeDupId = ProviderInstanceId.make("claude-dup");
+  const codexId = ProviderInstanceId.make("codex-main");
+  const agyId = ProviderInstanceId.make("agy-main");
+  const disabledId = ProviderInstanceId.make("codex-off");
+  const apiOnlyId = ProviderInstanceId.make("opencode-api");
+
+  function providerWithLimits(
+    instanceId: ProviderInstanceId,
+    driver: ProviderDriverKind,
+    overrides: Partial<ServerProvider> = {},
+  ): ServerProvider {
+    return {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", type: "subscription" },
+      checkedAt: "2026-12-26T17:59:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      ...overrides,
+    };
+  }
+
+  it("shows all enabled providers side by side in stable order and marks active thread provider", () => {
+    const providers: ServerProvider[] = [
+      providerWithLimits(claudeId, CLAUDE_DRIVER, {
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          credentialFingerprint: "fp-claude-1",
+          windows: [
+            makeWindow({ id: "five_hour", kind: "session", label: "Session", usedPercent: 40 }),
+            makeWindow({ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 18 }),
+          ],
+        },
+      }),
+      providerWithLimits(codexId, codexDriver, {
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          credentialFingerprint: "fp-codex-1",
+          windows: [makeWindow({ id: "primary", kind: "session", label: "5h", usedPercent: 25 })],
+        },
+      }),
+      providerWithLimits(agyId, AGY_DRIVER, {
+        models: [
+          {
+            slug: "gemini-2.5-pro",
+            name: "Gemini 2.5 Pro",
+            aliases: ["gemini-pro"],
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          credentialFingerprint: "fp-agy-1",
+          windows: [
+            makeWindow({ id: "3p-5h", kind: "session", label: "3p 5h", usedPercent: 12 }),
+            makeWindow({ id: "gemini-5h", kind: "session", label: "Gemini 5h", usedPercent: 55 }),
+          ],
+        },
+      }),
+      providerWithLimits(disabledId, codexDriver, { enabled: false }),
+      providerWithLimits(apiOnlyId, opencodeDriver, {
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported" },
+        },
+      }),
+    ];
+
+    const result = deriveAllProviderHudGroups({
+      providers,
+      activeProviderInstanceId: agyId,
+      activeModel: "gemini-pro",
+      sources: [],
+      now: NOW,
+      mode: "used",
+      resolveNotice: (limits) => (limits.unavailable ? "Sem assinatura" : null),
+    });
+
+    expect(result.barGroups.map((group) => group.instanceId)).toEqual([claudeId, codexId, agyId]);
+    expect(result.barGroups.map((group) => group.isActiveThreadProvider)).toEqual([
+      false,
+      false,
+      true,
+    ]);
+    expect(result.barGroups[2]?.primaryLimits.map((limit) => limit.id)).toEqual([
+      "gemini-5h",
+      "3p-5h",
+    ]);
+    expect(result.unavailableGroups.map((group) => group.instanceId)).toEqual([apiOnlyId]);
+    expect(result.unavailableGroups[0]?.notice).toBe("Sem assinatura");
+    expect(shortProviderLabel(codexDriver)).toBe("Codex");
+  });
+
+  it("deduplicates instances sharing the same credentialFingerprint and prefers the active one", () => {
+    const providers: ServerProvider[] = [
+      providerWithLimits(claudeId, CLAUDE_DRIVER, {
+        displayName: "Claude A",
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          credentialFingerprint: "shared-fp",
+          windows: [
+            makeWindow({ id: "five_hour", kind: "session", label: "Session", usedPercent: 30 }),
+          ],
+        },
+      }),
+      providerWithLimits(claudeDupId, CLAUDE_DRIVER, {
+        displayName: "Claude B",
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          credentialFingerprint: "shared-fp",
+          windows: [
+            makeWindow({ id: "five_hour", kind: "session", label: "Session", usedPercent: 30 }),
+          ],
+        },
+      }),
+      providerWithLimits(codexId, codexDriver, {
+        usageLimits: {
+          checkedAt: "2026-12-26T17:59:00.000Z",
+          windows: [],
+          needsUsageAccess: true,
+        },
+      }),
+    ];
+
+    const result = deriveAllProviderHudGroups({
+      providers,
+      activeProviderInstanceId: claudeDupId,
+      activeModel: null,
+      sources: [],
+      now: NOW,
+      mode: "used",
+      resolveNotice: () => null,
+    });
+
+    expect(result.barGroups.map((group) => group.instanceId)).toEqual([claudeDupId, codexId]);
+    expect(result.barGroups[0]?.isActiveThreadProvider).toBe(true);
+    expect(result.barGroups[1]?.needsUsageAccess).toBe(true);
   });
 });

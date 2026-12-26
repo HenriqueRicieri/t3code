@@ -2,25 +2,22 @@ import * as Schema from "effect/Schema";
 
 import { useLocalStorage, writeLocalStorageValue } from "../../../hooks/useLocalStorage";
 
-export const HUD_PREFERENCES_STORAGE_KEY = "t3code:custom-hud:prefs:v1";
+export const HUD_PREFERENCES_STORAGE_KEY = "t3code:custom-hud:prefs:v2";
 
 export const HudDisplayMode = Schema.Literals(["used", "remaining"]);
 export type HudDisplayMode = typeof HudDisplayMode.Type;
 
-export const HudPosition = Schema.Literals(["top", "composer"]);
-export type HudPosition = typeof HudPosition.Type;
-
 export const HudPreferencesSchema = Schema.Struct({
   mode: HudDisplayMode,
-  position: HudPosition,
-  collapsed: Schema.Boolean,
+  limitsCollapsed: Schema.Boolean,
+  contextCollapsed: Schema.Boolean,
 });
 export type HudPreferences = typeof HudPreferencesSchema.Type;
 
 export const DEFAULT_HUD_PREFERENCES: HudPreferences = {
   mode: "used",
-  position: "top",
-  collapsed: false,
+  limitsCollapsed: false,
+  contextCollapsed: false,
 };
 
 function updateHudPreferences(updater: (current: HudPreferences) => HudPreferences) {
@@ -44,17 +41,17 @@ export function toggleHudMode(): void {
   }));
 }
 
-export function toggleHudPosition(): void {
+export function toggleLimitsCollapsed(): void {
   updateHudPreferences((current) => ({
     ...current,
-    position: current.position === "top" ? "composer" : "top",
+    limitsCollapsed: !current.limitsCollapsed,
   }));
 }
 
-export function toggleHudCollapsed(): void {
+export function toggleContextCollapsed(): void {
   updateHudPreferences((current) => ({
     ...current,
-    collapsed: !current.collapsed,
+    contextCollapsed: !current.contextCollapsed,
   }));
 }
 

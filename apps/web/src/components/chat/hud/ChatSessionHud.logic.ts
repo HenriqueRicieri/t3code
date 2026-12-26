@@ -1,7 +1,12 @@
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import type { OrchestrationV2ProviderTurnTokenUsage } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderResetCredits,
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshots,
+} from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { mSource, msg } from "gt-react";
 import {
@@ -13,7 +18,13 @@ import {
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
 
-import { nextPoolReset, poolSources, type ThreadDetailsLimits } from "../ThreadDetailsUsage.logic";
+import {
+  nextPoolReset,
+  poolSources,
+  resolveThreadDetailsLimits,
+  resolveThreadHttpQuotas,
+  type ThreadDetailsLimits,
+} from "../ThreadDetailsUsage.logic";
 import type { HudDisplayMode } from "./hudPreferencesStore";
 
 export type HudTone = "ok" | "warning" | "error";
@@ -708,6 +719,156 @@ export function hudToneBgClass(tone: HudTone): string {
     case "ok":
       return "bg-success";
   }
+}
+
+export interface HudProviderGroup {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly label: string;
+  readonly accentColor: string | undefined;
+  readonly isActiveThreadProvider: boolean;
+  readonly allLimits: readonly HudLimitItem[];
+  readonly primaryLimits: readonly HudLimitItem[];
+  readonly needsUsageAccess: boolean;
+  readonly notice: string | null;
+  readonly resetCredits: ServerProviderResetCredits | null;
+  readonly worstTone: HudTone;
+}
+
+export interface HudProviderGroupsResult {
+  readonly barGroups: readonly HudProviderGroup[];
+  readonly unavailableGroups: readonly HudProviderGroup[];
+}
+
+export function shortProviderLabel(driver: ProviderDriverKind): string {
+  switch (driver) {
+    case "claudeAgent":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "antigravity":
+      return "Antigravity";
+    case "cursor":
+      return "Cursor";
+    case "opencode":
+      return "OpenCode";
+    case "grok":
+      return "Grok";
+    case "githubCopilot":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product brand name
+      return "Copilot";
+    case "pi":
+      return "Pi";
+    case "muse":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product brand name
+      return "Muse";
+    default:
+      return String(driver);
+  }
+}
+
+function worstToneOf(items: readonly HudLimitItem[]): HudTone {
+  if (items.some((item) => item.tone === "error")) return "error";
+  if (items.some((item) => item.tone === "warning")) return "warning";
+  return "ok";
+}
+
+export function deriveAllProviderHudGroups(input: {
+  readonly providers: readonly ServerProvider[];
+  readonly activeProviderInstanceId: ProviderInstanceId | null;
+  readonly activeModel: string | null;
+  readonly sources: UsageLimitSourceSnapshots;
+  readonly now: number;
+  readonly mode: HudDisplayMode;
+  readonly resolveNotice: (limits: ServerProviderUsageLimits) => string | null;
+}): HudProviderGroupsResult {
+  const candidates = input.providers.filter(
+    (provider) =>
+      (provider.enabled && provider.installed) ||
+      provider.instanceId === input.activeProviderInstanceId,
+  );
+
+  const built: HudProviderGroup[] = [];
+  const indexByFingerprint = new Map<string, number>();
+
+  for (const provider of candidates) {
+    const isActive = provider.instanceId === input.activeProviderInstanceId;
+    const modelForProvider = isActive ? input.activeModel : null;
+    const resolved = resolveThreadDetailsLimits(
+      provider.instanceId,
+      modelForProvider,
+      input.providers,
+      input.sources,
+      input.now,
+    );
+    const quotas = resolveThreadHttpQuotas(provider.instanceId, input.sources);
+    const instanceLimits = resolved?.kind === "instance" ? resolved.limits : undefined;
+    const needsUsageAccess = Boolean(instanceLimits?.needsUsageAccess);
+    const notice = instanceLimits ? input.resolveNotice(instanceLimits) : null;
+    const allLimits = deriveHudLimits({
+      resolved,
+      quotas,
+      provider,
+      now: input.now,
+      mode: input.mode,
+    });
+    const primaryLimits = selectPrimaryHudLimits(
+      allLimits,
+      provider.driver,
+      modelForProvider,
+      2,
+      provider,
+    );
+    const resetCredits =
+      instanceLimits?.resetCredits && instanceLimits.resetCredits.availableCount > 0
+        ? instanceLimits.resetCredits
+        : null;
+
+    const group: HudProviderGroup = {
+      instanceId: provider.instanceId,
+      driver: provider.driver,
+      label: provider.displayName?.trim() || shortProviderLabel(provider.driver),
+      accentColor: provider.accentColor,
+      isActiveThreadProvider: isActive,
+      allLimits,
+      primaryLimits,
+      needsUsageAccess,
+      notice,
+      resetCredits,
+      worstTone: worstToneOf(allLimits),
+    };
+
+    const rawFingerprint =
+      instanceLimits?.credentialFingerprint?.trim() ||
+      provider.usageLimits?.credentialFingerprint?.trim() ||
+      "";
+    if (rawFingerprint.length > 0) {
+      const dedupeKey = `${provider.driver}\u0000${rawFingerprint}`;
+      const existingIndex = indexByFingerprint.get(dedupeKey);
+      if (existingIndex !== undefined) {
+        const existing = built[existingIndex];
+        if (existing && !existing.isActiveThreadProvider && isActive) {
+          built[existingIndex] = group;
+        }
+        continue;
+      }
+      indexByFingerprint.set(dedupeKey, built.length);
+    }
+
+    built.push(group);
+  }
+
+  const barGroups: HudProviderGroup[] = [];
+  const unavailableGroups: HudProviderGroup[] = [];
+  for (const group of built) {
+    if (group.allLimits.length > 0 || group.needsUsageAccess) {
+      barGroups.push(group);
+    } else {
+      unavailableGroups.push(group);
+    }
+  }
+
+  return { barGroups, unavailableGroups };
 }
 
 export function hudToneBadgeClass(tone: HudTone): string {
