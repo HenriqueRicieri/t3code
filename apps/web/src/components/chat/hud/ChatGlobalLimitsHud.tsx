@@ -46,7 +46,19 @@ export interface ChatGlobalLimitsHudProps {
   readonly sources: UsageLimitSourceSnapshots;
 }
 
-function CardWindowRow({ limit }: { readonly limit: HudLimitItem }) {
+function sectionHasTail(limits: readonly HudLimitItem[]): boolean {
+  return limits.some(
+    (limit) => limit.isReset || limit.estimatedExhaustionMs !== null || limit.resetInMs !== null,
+  );
+}
+
+function CardWindowRow({
+  limit,
+  showTail,
+}: {
+  readonly limit: HudLimitItem;
+  readonly showTail: boolean;
+}) {
   const gt = useGT();
   const tailText = limit.isReset
     ? gt`zerou`
@@ -54,23 +66,30 @@ function CardWindowRow({ limit }: { readonly limit: HudLimitItem }) {
       ? `~${formatSpanPt(limit.estimatedExhaustionMs)}`
       : limit.resetInMs !== null
         ? formatSpanPt(limit.resetInMs)
-        : "-";
+        : "";
   const warn = !limit.isReset && limit.estimatedExhaustionMs !== null;
 
   return (
-    <div className="grid grid-cols-[minmax(1.5rem,auto)_2.5rem_3.75rem_minmax(2.75rem,auto)] items-center gap-x-2">
+    <div
+      className={cn(
+        "grid items-center gap-x-1.5 leading-4",
+        showTail
+          ? "grid-cols-[minmax(1.25rem,auto)_2.2rem_2.75rem_minmax(2.4rem,auto)]"
+          : "grid-cols-[minmax(1.25rem,auto)_2.2rem_2.75rem]",
+      )}
+    >
       <span className="truncate text-2xs font-medium text-muted-foreground">
         {limit.shortLabel}
       </span>
       <span
         className={cn(
-          "text-right text-xs font-semibold tabular-nums",
+          "text-right text-2xs font-semibold tabular-nums",
           hudToneTextClass(limit.tone),
         )}
       >
         {formatPercentPt(limit.displayPercent)}
       </span>
-      <span className="relative h-1.5 w-15 overflow-hidden rounded-full bg-foreground/12">
+      <span className="relative h-1.5 w-11 overflow-hidden rounded-full bg-foreground/12">
         {limit.displayPercent > 0 ? (
           <span
             className={cn(
@@ -88,15 +107,17 @@ function CardWindowRow({ limit }: { readonly limit: HudLimitItem }) {
           />
         ) : null}
       </span>
-      <span
-        className={cn(
-          "inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-right text-2xs tabular-nums",
-          warn ? "font-medium text-warning-foreground" : "text-muted-foreground",
-        )}
-      >
-        {warn ? <TrendingUpIcon className="size-3 shrink-0" aria-hidden /> : null}
-        {tailText}
-      </span>
+      {showTail ? (
+        <span
+          className={cn(
+            "inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-right text-3xs tabular-nums",
+            warn ? "font-medium text-warning-foreground" : "text-muted-foreground",
+          )}
+        >
+          {warn ? <TrendingUpIcon className="size-2.5 shrink-0" aria-hidden /> : null}
+          {tailText}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -333,104 +354,112 @@ function ChatGlobalLimitsHudInner({
   return (
     <div
       data-custom-limits-hud="expanded"
-      className="shrink-0 border-b border-border/60 bg-background/95 px-3 py-2 sm:px-5"
+      className="shrink-0 border-b border-border/60 bg-background/95 px-3 py-1 sm:px-5"
     >
-      <div className="flex items-start justify-between gap-3">
-        <div ref={deckRef} className="flex min-w-0 flex-1 flex-wrap items-stretch gap-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <div ref={deckRef} className="flex min-w-0 flex-wrap items-stretch gap-2">
           {barGroups.length === 0 ? (
             <button
               type="button"
               onClick={() => setPopoverOpen((open) => !open)}
-              className="flex cursor-pointer items-center rounded-xl border border-border/60 bg-card/55 px-3 py-2 text-xs text-muted-foreground outline-none transition-colors hover:border-border hover:bg-card focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex cursor-pointer items-center rounded-lg border border-border/60 bg-card/55 px-2.5 py-1 text-xs text-muted-foreground outline-none transition-colors hover:border-border hover:bg-card focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <T>Sem limites de plano reportados</T>
             </button>
           ) : (
-            barGroups.map((group) => (
-              <button
-                key={group.instanceId}
-                type="button"
-                aria-expanded={popoverOpen}
-                aria-label={gt`Abrir detalhes de limites de ${{ provider: group.label }}`}
-                onClick={() => setPopoverOpen((open) => !open)}
-                className={cn(
-                  "flex cursor-pointer flex-col justify-between gap-1.5 rounded-xl border px-3 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  group.worstTone === "error"
-                    ? "border-error/45 bg-error-surface/35 hover:border-error/65 hover:bg-error-surface/50"
-                    : group.isActiveThreadProvider
-                      ? "border-foreground/22 bg-card hover:border-foreground/35"
-                      : "border-border/65 bg-card/60 hover:border-border hover:bg-card",
-                )}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <ProviderInstanceIcon
-                      driverKind={group.driver}
-                      displayName={group.label}
-                      accentColor={group.accentColor}
-                      iconClassName="size-4"
-                    />
-                    <span className="truncate text-xs font-semibold text-foreground">
-                      {group.label}
+            barGroups.map((group) => {
+              const singleLimits = group.sections[0]?.limits ?? group.primaryLimits;
+              const singleHasTail = sectionHasTail(singleLimits);
+              return (
+                <button
+                  key={group.instanceId}
+                  type="button"
+                  aria-expanded={popoverOpen}
+                  aria-label={gt`Abrir detalhes de limites de ${{ provider: group.label }}`}
+                  onClick={() => setPopoverOpen((open) => !open)}
+                  className={cn(
+                    "flex cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-1 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    group.worstTone === "error"
+                      ? "border-error/45 bg-error-surface/35 hover:border-error/65 hover:bg-error-surface/50"
+                      : group.isActiveThreadProvider
+                        ? "border-foreground/22 bg-card hover:border-foreground/35"
+                        : "border-border/65 bg-card/60 hover:border-border hover:bg-card",
+                  )}
+                >
+                  <span className="flex shrink-0 flex-col justify-center gap-0.5 border-r border-border/50 pr-2.5">
+                    <span className="flex items-center gap-1.5">
+                      <ProviderInstanceIcon
+                        driverKind={group.driver}
+                        displayName={group.label}
+                        accentColor={group.accentColor}
+                        iconClassName="size-3.5"
+                      />
+                      <span className="truncate text-2xs font-semibold leading-4 text-foreground">
+                        {group.label}
+                      </span>
                     </span>
+                    {group.isActiveThreadProvider ? (
+                      <span className="inline-flex items-center gap-1 text-3xs font-medium leading-3.5 text-foreground/75">
+                        <span aria-hidden className="size-1.5 rounded-full bg-info" />
+                        <T>ativo</T>
+                      </span>
+                    ) : group.worstTone === "error" ? (
+                      <span className="text-3xs font-medium leading-3.5 text-error-foreground">
+                        <T>limite</T>
+                      </span>
+                    ) : null}
                   </span>
-                  {group.isActiveThreadProvider ? (
-                    <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-3xs font-medium text-accent-foreground">
-                      <T>ativo</T>
-                    </span>
-                  ) : group.worstTone === "error" ? (
-                    <span className="shrink-0 rounded-full bg-error-surface px-1.5 py-0.5 text-3xs font-medium text-error-foreground">
-                      <T>limite</T>
-                    </span>
-                  ) : null}
-                </div>
 
-                {group.needsUsageAccess && group.allLimits.length === 0 ? (
-                  <span className="text-2xs text-muted-foreground">
-                    <T>Liberar leitura de limites</T>
-                  </span>
-                ) : group.sections.length > 1 ? (
-                  <div className="flex items-stretch gap-3">
-                    {group.sections.map((section, idx) => (
-                      <Fragment key={section.key}>
-                        {idx > 0 ? (
-                          <span aria-hidden className="w-px shrink-0 bg-border/60" />
-                        ) : null}
-                        <div className="flex flex-col gap-1">
-                          {section.title ? (
-                            <span
-                              className={cn(
-                                "text-3xs font-medium",
-                                section.isActiveFamily
-                                  ? "text-foreground"
-                                  : "text-muted-foreground",
-                              )}
-                            >
-                              {section.title}
+                  {group.needsUsageAccess && group.allLimits.length === 0 ? (
+                    <span className="text-2xs text-muted-foreground">
+                      <T>Liberar limites</T>
+                    </span>
+                  ) : group.sections.length > 1 ? (
+                    <span className="flex items-center gap-2.5">
+                      {group.sections.map((section, idx) => {
+                        const hasTail = sectionHasTail(section.limits);
+                        return (
+                          <Fragment key={section.key}>
+                            {idx > 0 ? (
+                              <span aria-hidden className="h-7 w-px shrink-0 bg-border/55" />
+                            ) : null}
+                            <span className="flex items-center gap-1.5">
+                              {section.title ? (
+                                <span
+                                  className={cn(
+                                    "shrink-0 text-3xs font-medium leading-3.5",
+                                    section.isActiveFamily
+                                      ? "text-foreground"
+                                      : "text-muted-foreground",
+                                  )}
+                                >
+                                  {section.title}
+                                </span>
+                              ) : null}
+                              <span className="flex flex-col gap-0.5">
+                                {section.limits.map((limit) => (
+                                  <CardWindowRow key={limit.key} limit={limit} showTail={hasTail} />
+                                ))}
+                              </span>
                             </span>
-                          ) : null}
-                          <div className="flex flex-col gap-1">
-                            {section.limits.map((limit) => (
-                              <CardWindowRow key={limit.key} limit={limit} />
-                            ))}
-                          </div>
-                        </div>
-                      </Fragment>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-1">
-                    {(group.sections[0]?.limits ?? group.primaryLimits).map((limit) => (
-                      <CardWindowRow key={limit.key} limit={limit} />
-                    ))}
-                  </div>
-                )}
-              </button>
-            ))
+                          </Fragment>
+                        );
+                      })}
+                    </span>
+                  ) : (
+                    <span className="flex flex-col gap-0.5">
+                      {singleLimits.map((limit) => (
+                        <CardWindowRow key={limit.key} limit={limit} showTail={singleHasTail} />
+                      ))}
+                    </span>
+                  )}
+                </button>
+              );
+            })
           )}
         </div>
 
-        <div className="flex shrink-0 flex-col items-end justify-center gap-1 pt-0.5">
+        <div className="flex shrink-0 flex-col justify-center gap-0.5 pl-1">
           <div className="flex items-center gap-1">
             {pendingAccessGroups.length > 0 && canManageProviders ? (
               <Button
@@ -455,7 +484,7 @@ function ChatGlobalLimitsHudInner({
                     aria-pressed={prefs.mode === "remaining"}
                     aria-label={gt`Modo atual: ${{ mode: modeLabel }}. Clique para alternar`}
                     onClick={toggleHudMode}
-                    className="inline-flex h-6 cursor-pointer items-center rounded-md border border-border/65 bg-card/80 px-2 text-2xs font-medium tabular-nums text-muted-foreground outline-none transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    className="inline-flex h-5 cursor-pointer items-center rounded-md border border-border/65 bg-card/80 px-1.5 text-3xs font-medium tabular-nums text-muted-foreground outline-none transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   />
                 }
               >
@@ -471,7 +500,7 @@ function ChatGlobalLimitsHudInner({
             type="button"
             onClick={toggleLimitsCollapsed}
             aria-label={gt`Recolher barra de limites`}
-            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-md px-1 text-3xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ChevronUpIcon className="size-3" aria-hidden />
             <T>Ocultar</T>
