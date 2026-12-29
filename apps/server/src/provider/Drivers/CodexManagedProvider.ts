@@ -9,14 +9,19 @@ import {
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
+import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
+import { makeCodexPromptSuggestionSampler } from "../CodexPromptSuggestion.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { chatGptModels } from "../CodexChatGptModels.ts";
 import { makeCodexManagedRuntime } from "../CodexManagedRuntime.ts";
@@ -33,6 +38,7 @@ import {
   checkCodexProviderStatus,
   makePendingCodexProvider,
   probeCodexSkillsForCwd,
+  withCodexAppServerClient,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -361,6 +367,14 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         models,
         resolveRuntime: runtime.resolve,
         skillNamesByCwd,
+        isUsageExhausted: Effect.fn("CodexManagedProvider.isUsageExhausted")(function* (model) {
+          const current = yield* snapshot.getSnapshot;
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          return (
+            exhaustedUsageWindow(current, now, model) !== undefined ||
+            exhaustedUsageWindow(current, now, null) !== undefined
+          );
+        }),
       }),
   });
   const nativeGeneration = yield* makeCodexTextGeneration(
@@ -397,6 +411,37 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         nativeGeneration.generateTranscriptionPostProcessing(value),
       ),
   };
+  const sampleUsage = yield* CodexSampleUsage.CodexSampleUsage.pipe(
+    Effect.provide(CodexSampleUsage.layer),
+  );
+  const random = yield* SecureRandom.SecureRandom;
+  const samplePromptSuggestion = makeCodexPromptSuggestionSampler({
+    instanceId,
+    getSnapshot: snapshot.getSnapshot,
+    refreshSnapshot: snapshot.refresh,
+    sampleUsage,
+    withClient: (use) =>
+      runtime.auth.controller.withAccess!(
+        runtime.resolve.pipe(
+          Effect.flatMap((effective) =>
+            withCodexAppServerClient({
+              binaryPath: effective.config.binaryPath,
+              homePath: effective.config.homePath,
+              launchArgs: effective.config.launchArgs,
+              cwd: process.cwd(),
+              environment: effective.environment,
+            }),
+          ),
+          Effect.flatMap(use),
+        ),
+      ).pipe(
+        Effect.scoped,
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      ),
+    fileSystem,
+    pathService: path,
+    random,
+  });
   return {
     instanceId,
     driverKind: DRIVER,
@@ -407,6 +452,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     snapshot,
     orchestrationAdapter,
     textGeneration,
+    samplePromptSuggestion,
     investigatesCheckout: true,
     auth: runtime.auth.controller,
     snapshotForCwd: (cwd: string) =>

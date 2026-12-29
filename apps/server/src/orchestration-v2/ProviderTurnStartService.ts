@@ -3802,6 +3802,28 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
+        onRootRunCompleted: () =>
+          providerSessions.samplePromptSuggestionAfterRun?.({
+            appThread: projection.thread,
+            run: runningRun,
+            driver: runningProviderThread.driver,
+            cwd: resolvedRuntimePolicy.cwd ?? "",
+            message: {
+              messageId: message.id,
+              text: userText,
+              attachments: promptAttachments,
+              ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
+              createdBy: message.createdBy,
+              creationSource: message.creationSource,
+              ...(message.scheduledTaskId === undefined
+                ? {}
+                : { scheduledTaskId: message.scheduledTaskId }),
+              ...(message.senderThreadId === undefined
+                ? {}
+                : { senderThreadId: message.senderThreadId }),
+            },
+            resume: manualResume && unsentResumeMessage === undefined,
+          }) ?? Effect.void,
       });
     });
 

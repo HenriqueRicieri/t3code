@@ -59,8 +59,15 @@ import {
   withMetrics,
 } from "../observability/Metrics.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
+import {
+  buildCodexPromptSuggestionTurns,
+  isCodexPromptSuggestionAvailable,
+  selectCodexPromptSuggestionModel,
+} from "../provider/CodexPromptSuggestion.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { CODEX_DRIVER_KIND } from "./Adapters/CodexAdapterSupport.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -100,6 +107,11 @@ import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
 } from "@t3tools/provider-core/server/subagentProjection";
+import {
+  canSuggestPrompt,
+  makeLatestPromptSampler,
+  offerablePromptSuggestion,
+} from "@t3tools/provider-core/server/promptSuggestion";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { pullRequestWatchWillWake } from "./pullRequestWatch.ts";
@@ -389,6 +401,15 @@ export interface ProviderSessionManagerV2Shape {
   readonly subscribePromptSuggestion: (
     threadId: ThreadId,
   ) => Stream.Stream<OrchestrationV2PromptSuggestion>;
+  /** Generates a next-prompt suggestion via Codex after a non-Codex root run completes. */
+  readonly samplePromptSuggestionAfterRun?: (input: {
+    readonly appThread: OrchestrationV2AppThread;
+    readonly run: OrchestrationV2Run;
+    readonly driver: ProviderDriverKind;
+    readonly cwd: string;
+    readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
+    readonly resume?: boolean;
+  }) => Effect.Effect<void>;
 }
 
 export class ProviderSessionManagerV2 extends Context.Service<
@@ -602,6 +623,21 @@ export const layerWithOptions = (
       const promptSuggestionStore = yield* SubscriptionRef.make<
         ReadonlyMap<ThreadId, NonNullable<OrchestrationV2PromptSuggestion>>
       >(new Map());
+      const writePromptSuggestion = (threadId: ThreadId, runId: RunId, text: string) =>
+        SubscriptionRef.update(promptSuggestionStore, (current) => {
+          const next = new Map(current);
+          next.delete(threadId);
+          if (text === "") return next;
+          next.set(threadId, { runId, text });
+          for (const existingThreadId of next.keys()) {
+            if (next.size <= MAX_PROMPT_SUGGESTIONS) break;
+            next.delete(existingThreadId);
+          }
+          return next;
+        });
+      const providerInstances = yield* Effect.serviceOption(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+      );
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -730,6 +766,96 @@ export const layerWithOptions = (
         },
       );
       const layerScope = yield* Effect.scope;
+      const runCrossProviderPromptSampler = makeLatestPromptSampler(
+        layerScope,
+        "orchestration-v2.codex-cross-provider-prompt-suggestion-failed",
+      );
+      const samplePromptSuggestionAfterRun: NonNullable<
+        ProviderSessionManagerV2Shape["samplePromptSuggestionAfterRun"]
+      > = Effect.fn("ProviderSessionManagerV2.samplePromptSuggestionAfterRun")(function* (input) {
+        if (input.driver === CODEX_DRIVER_KIND) return;
+        if (!(yield* promptSuggestionsEnabled) || Option.isNone(providerInstances)) {
+          yield* runCrossProviderPromptSampler(input.appThread.id, null);
+          return;
+        }
+        yield* runCrossProviderPromptSampler(
+          input.appThread.id,
+          Effect.gen(function* () {
+            const records = yield* projectionStore.getThreadRecords(
+              input.appThread.id,
+              ["messages"],
+              { messageRoles: ["user", "assistant"] },
+            );
+            const lastRunUserMessage = [...records.messages]
+              .reverse()
+              .find((message) => message.role === "user" && message.runId === input.run.id);
+            const sourceMessage =
+              lastRunUserMessage === undefined
+                ? input.message
+                : {
+                    messageId: lastRunUserMessage.id,
+                    text: lastRunUserMessage.text,
+                    attachments: lastRunUserMessage.attachments,
+                    createdBy: lastRunUserMessage.createdBy,
+                    creationSource: lastRunUserMessage.creationSource,
+                    ...(lastRunUserMessage.scheduledTaskId === undefined
+                      ? {}
+                      : { scheduledTaskId: lastRunUserMessage.scheduledTaskId }),
+                    ...(lastRunUserMessage.senderThreadId === undefined
+                      ? {}
+                      : { senderThreadId: lastRunUserMessage.senderThreadId }),
+                  };
+            if (
+              !canSuggestPrompt({
+                appThread: input.appThread,
+                message: sourceMessage,
+                ...(input.resume === undefined ? {} : { resume: input.resume }),
+                restartContinuationOfRunId: input.run.restartContinuationOfRunId,
+              })
+            ) {
+              return;
+            }
+            const turns = buildCodexPromptSuggestionTurns(records.messages);
+            if (turns.length === 0) return;
+
+            const candidates = (yield* providerInstances.value.listInstances)
+              .filter(
+                (instance) =>
+                  instance.driverKind === CODEX_DRIVER_KIND &&
+                  instance.enabled &&
+                  instance.samplePromptSuggestion !== undefined,
+              )
+              .toSorted((left, right) => {
+                const leftDefault = left.instanceId === "codex" ? 0 : 1;
+                const rightDefault = right.instanceId === "codex" ? 0 : 1;
+                return leftDefault - rightDefault;
+              });
+            const now = DateTime.toEpochMillis(yield* DateTime.now);
+            let selectedInstance: (typeof candidates)[number] | undefined;
+            for (const candidate of candidates) {
+              const candidateSnapshot = yield* candidate.snapshot.getSnapshot;
+              const model = selectCodexPromptSuggestionModel(candidateSnapshot.models);
+              if (isCodexPromptSuggestionAvailable(candidateSnapshot, now, model)) {
+                selectedInstance = candidate;
+                break;
+              }
+            }
+            if (selectedInstance?.samplePromptSuggestion === undefined) return;
+
+            const raw = yield* selectedInstance.samplePromptSuggestion({
+              cwd: input.cwd,
+              turns,
+            });
+            if (raw == null) return;
+            const text = offerablePromptSuggestion(
+              { appThread: input.appThread, message: sourceMessage, inlineContextLength: 0 },
+              raw,
+            );
+            if (text === null) return;
+            yield* writePromptSuggestion(input.appThread.id, input.run.id, text);
+          }),
+        );
+      });
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
       const shutdownSignal = { received: false };
       const onShutdownSignal = () => {
@@ -3244,7 +3370,8 @@ export const layerWithOptions = (
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
-              prepareTextCache(input.message.attachments).pipe(
+              runCrossProviderPromptSampler(input.threadId, null).pipe(
+                Effect.andThen(prepareTextCache(input.message.attachments)),
                 Effect.andThen(agentFeedbackMode),
                 Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
                 turnMetrics("send", input.modelSelection.model),
@@ -3707,20 +3834,12 @@ export const layerWithOptions = (
               );
             }
             if (nativeEvent.type === "prompt_suggestion.updated") {
-              return SubscriptionRef.update(promptSuggestionStore, (current) => {
-                const next = new Map(current);
-                next.delete(nativeEvent.threadId);
-                if (nativeEvent.text === "") return next;
-                next.set(nativeEvent.threadId, {
-                  runId: nativeEvent.runId,
-                  text: nativeEvent.text,
-                });
-                for (const threadId of next.keys()) {
-                  if (next.size <= MAX_PROMPT_SUGGESTIONS) break;
-                  next.delete(threadId);
-                }
-                return next;
-              });
+              if (nativeEvent.driver !== CODEX_DRIVER_KIND) return Effect.void;
+              return writePromptSuggestion(
+                nativeEvent.threadId,
+                nativeEvent.runId,
+                nativeEvent.text,
+              );
             }
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
@@ -4124,6 +4243,7 @@ export const layerWithOptions = (
                   Effect.forkIn(sessionScope),
                 );
               }
+              const isCodexDriver = adapter.driver === CODEX_DRIVER_KIND;
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
@@ -4133,8 +4253,10 @@ export const layerWithOptions = (
                     modelSelection: input.modelSelection,
                     runtimePolicy: input.runtimePolicy,
                     initialTurnAllowsPromptSuggestions:
-                      input.initialTurnAllowsPromptSuggestions === true,
-                    promptSuggestions: promptSuggestionsEnabled,
+                      isCodexDriver && input.initialTurnAllowsPromptSuggestions === true,
+                    promptSuggestions: isCodexDriver
+                      ? promptSuggestionsEnabled
+                      : Effect.succeed(false),
                     backgroundCompaction: backgroundCompactionEnabled,
                     ...(input.resumeFromSession === undefined
                       ? {}
@@ -4658,6 +4780,7 @@ export const layerWithOptions = (
             ),
             Stream.changes,
           ),
+        samplePromptSuggestionAfterRun,
       } satisfies ProviderSessionManagerV2Shape);
     }),
   );

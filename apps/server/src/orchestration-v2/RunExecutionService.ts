@@ -790,6 +790,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+  readonly onRootRunCompleted?: () => Effect.Effect<void>;
 }
 
 type RunBaselineInput = Pick<
@@ -1598,14 +1599,21 @@ export const layer: Layer.Layer<
           // as interrupted. The completed write refuses in the same transaction
           // as a stored Stop request, so a racing Stop stays authoritative.
           const handedOff = terminal.status === "interrupted" && (yield* workspaceHandedOff);
-          if (!handedOff || !(yield* writeTerminal({ ...terminal, status: "completed" }))) {
-            yield* writeTerminal(terminal);
+          let committedCompleted = false;
+          if (handedOff && (yield* writeTerminal({ ...terminal, status: "completed" }))) {
+            committedCompleted = true;
+          } else {
+            const committed = yield* writeTerminal(terminal);
+            committedCompleted = committed && terminal.status === "completed";
           }
           if (isRunOwnedSubagentTerminalStatus(terminal.status) && !childTurnsContinue(terminal)) {
             yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
             idleFlushClosed = true;
           }
           yield* Ref.set(rootRunFinalized, true);
+          if (committedCompleted && input.onRootRunCompleted !== undefined) {
+            yield* input.onRootRunCompleted().pipe(Effect.ignoreCause({ log: true }));
+          }
         });
         // The stored rows of the work this run still tracks as open on the given threads.
         const loadTrackedWork = Effect.fn("RunExecutionService.loadTrackedWork")(function* (

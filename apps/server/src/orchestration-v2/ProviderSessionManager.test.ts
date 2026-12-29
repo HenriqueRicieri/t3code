@@ -19,6 +19,7 @@ import {
   missingWorkspaceMessage,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   ServerSettingsError,
   type ServerSettings as ServerSettingsType,
@@ -454,10 +455,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >;
-    readonly beforeOpen?: (input: {
-      readonly providerSessionId: ProviderSessionId;
-      readonly initialProviderItemIdentityVersion?: 2;
-    }) => Effect.Effect<void>;
+    readonly driver?: ProviderDriverKind;
+    readonly beforeOpen?: (
+      input: ProviderAdapter.ProviderAdapterOpenSessionInput,
+    ) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -505,9 +506,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       ),
     ),
   );
+  const adapterDriver = options.driver ?? CODEX_DRIVER;
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: ProviderInstanceId.make("codex"),
-    driver: CODEX_DRIVER,
+    driver: adapterDriver,
     viewedIdlePolicy: codexViewedIdlePolicy,
     requiresInstallationWhileRunning: true,
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
@@ -560,7 +562,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
         const archivedNativeThreadIds = new Set<string | null | undefined>();
         return {
           instanceId: ProviderInstanceId.make("codex"),
-          driver: CODEX_DRIVER,
+          driver: adapterDriver,
           providerSessionId: input.providerSessionId,
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
@@ -706,10 +708,10 @@ function layerTest(input: {
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
   >;
-  readonly beforeOpen?: (input: {
-    readonly providerSessionId: ProviderSessionId;
-    readonly initialProviderItemIdentityVersion?: 2;
-  }) => Effect.Effect<void>;
+  readonly driver?: ProviderDriverKind;
+  readonly beforeOpen?: (
+    input: ProviderAdapter.ProviderAdapterOpenSessionInput,
+  ) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -749,6 +751,7 @@ function layerTest(input: {
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
+  readonly providerInstanceRegistryLayer?: Layer.Layer<ProviderInstanceRegistry.ProviderInstanceRegistry>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -770,6 +773,7 @@ function layerTest(input: {
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
       failEventStream: input.failEventStream ?? false,
+      ...(input.driver === undefined ? {} : { driver: input.driver }),
       ...(input.normalizeThreadLoadModelSelection === undefined
         ? {}
         : { normalizeThreadLoadModelSelection: input.normalizeThreadLoadModelSelection }),
@@ -890,6 +894,9 @@ function layerTest(input: {
           ...(input.toolCallSweepGate === undefined
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
+          ...(input.providerInstanceRegistryLayer === undefined
+            ? []
+            : [input.providerInstanceRegistryLayer]),
         ),
       ),
     ),
@@ -3716,4 +3723,387 @@ it.effect("ProviderSessionManagerV2 sends the feedback mode with every turn it s
       Effect.scoped,
     );
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 disables native non-Codex prompt suggestions and routes them through Codex",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const openedInputs: Array<ProviderAdapter.ProviderAdapterOpenSessionInput> = [];
+      const sampledCalls: Array<{
+        readonly cwd: string;
+        readonly turns: ReadonlyArray<{ readonly user: string; readonly assistant: string }>;
+      }> = [];
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexSnapshotLayer = (usageUsedPercent: number) => {
+        const snapshotValue: ServerProvider = {
+          instanceId: codexInstanceId,
+          driver: CODEX_DRIVER,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: "0.180.0",
+          auth: { status: "authenticated", label: "ChatGPT" },
+          checkedAt: "2026-12-29T12:00:00.000Z",
+          models: [{ slug: "gpt-6-mini", name: "GPT-6 Mini", isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-12-29T12:00:00.000Z",
+            windows: [
+              {
+                id: "primary",
+                kind: "session",
+                label: "Session",
+                usedPercent: usageUsedPercent,
+                resetsAt: "2099-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        };
+        return Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          getInstance: () => Effect.undefined,
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.die("unused"),
+          listInstances: Effect.succeed([
+            {
+              instanceId: codexInstanceId,
+              driverKind: CODEX_DRIVER,
+              continuationIdentity: { driverKind: CODEX_DRIVER, continuationKey: "codex:default" },
+              displayName: "Codex",
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () => Effect.die("unused"),
+                getSnapshot: Effect.succeed(snapshotValue),
+                refresh: Effect.die("unused"),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: undefined as never,
+              textGeneration: undefined as never,
+              samplePromptSuggestion: (req: {
+                readonly cwd: string;
+                readonly turns: ReadonlyArray<{
+                  readonly user: string;
+                  readonly assistant: string;
+                }>;
+              }) =>
+                Effect.sync(() => {
+                  sampledCalls.push(req);
+                  return "Roda os testes de regressao";
+                }),
+            },
+          ]),
+        });
+      };
+
+      // 1. Healthy Codex: native non-Codex suggestion is suppressed; cross-provider Codex suggestion publishes.
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-psm-codex-suggestion-route");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          initialTurnAllowsPromptSuggestions: true,
+        });
+        assert.lengthOf(openedInputs, 1);
+        assert.isFalse(openedInputs[0]!.initialTurnAllowsPromptSuggestions);
+        assert.isFalse(yield* openedInputs[0]!.promptSuggestions!);
+
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const userMessageId = yield* idAllocator.allocate.message({ threadId, ordinal: 1 });
+        const assistantMessageId = yield* idAllocator.allocate.message({ threadId, ordinal: 2 });
+        const run = makeRun(threadId, runId, now, {
+          ordinal: 1,
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          userMessageId,
+          rootNodeId,
+          status: "completed",
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: run,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: userMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user",
+                text: "Implementa validacao de email",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: "user",
+                creationSource: "web",
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: assistantMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "assistant",
+                text: "Implementei a validacao e atualizei o schema.",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: "agent",
+                creationSource: "provider",
+              },
+            },
+          ],
+        });
+
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        yield* Queue.offer(queue, {
+          type: "prompt_suggestion.updated",
+          driver: claudeDriver,
+          threadId,
+          runId,
+          text: "Ignored Claude suggestion",
+        });
+
+        const sub = yield* manager
+          .subscribePromptSuggestion(threadId)
+          .pipe(Stream.toQueue({ capacity: "unbounded" }));
+        yield* manager.samplePromptSuggestionAfterRun!({
+          appThread,
+          run,
+          driver: claudeDriver,
+          cwd: process.cwd(),
+          message: {
+            messageId: userMessageId,
+            text: "Implementa validacao de email",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        const emitted = yield* Queue.take(sub).pipe(
+          Effect.filterOrElse(
+            (value) => value !== null,
+            () => Queue.take(sub),
+          ),
+        );
+        assert.deepEqual(emitted, { runId, text: "Roda os testes de regressao" });
+        assert.lengthOf(sampledCalls, 1);
+
+        // Automated/agent final steer must not sample.
+        const steerMessageId = yield* idAllocator.allocate.message({ threadId, ordinal: 3 });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: steerMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user",
+                text: "Update on pull request #99",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: "agent",
+                creationSource: "server",
+              },
+            },
+          ],
+        });
+        yield* manager.samplePromptSuggestionAfterRun!({
+          appThread,
+          run,
+          driver: claudeDriver,
+          cwd: process.cwd(),
+          message: {
+            messageId: userMessageId,
+            text: "Implementa validacao de email",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        yield* Effect.sleep("20 millis").pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("50 millis");
+        yield* Effect.yieldNow;
+        assert.lengthOf(sampledCalls, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            driver: claudeDriver,
+            beforeOpen: (input) =>
+              Effect.sync(() => {
+                openedInputs.push(input);
+              }),
+            serverSettingsLayer: ServerSettings.layerTest({ promptSuggestionsEnabled: true }),
+            providerInstanceRegistryLayer: codexSnapshotLayer(10),
+          }),
+        ),
+        Effect.scoped,
+      );
+
+      // 2. Exhausted Codex: silently skips sampling.
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-psm-codex-suggestion-exhausted");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const userMessageId = yield* idAllocator.allocate.message({ threadId, ordinal: 1 });
+        const assistantMessageId = yield* idAllocator.allocate.message({ threadId, ordinal: 2 });
+        const run = makeRun(threadId, runId, now, {
+          ordinal: 1,
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          userMessageId,
+          rootNodeId,
+          status: "completed",
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: run,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: userMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user",
+                text: "Oi",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: "user",
+                creationSource: "web",
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: assistantMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "assistant",
+                text: "Tudo certo!",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: "agent",
+                creationSource: "provider",
+              },
+            },
+          ],
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        yield* manager.samplePromptSuggestionAfterRun!({
+          appThread,
+          run,
+          driver: claudeDriver,
+          cwd: process.cwd(),
+          message: {
+            messageId: userMessageId,
+            text: "Oi",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        yield* Effect.yieldNow;
+        assert.lengthOf(sampledCalls, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            driver: claudeDriver,
+            serverSettingsLayer: ServerSettings.layerTest({ promptSuggestionsEnabled: true }),
+            providerInstanceRegistryLayer: codexSnapshotLayer(100),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
 );

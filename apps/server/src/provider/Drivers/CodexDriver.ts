@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,9 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
+import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
+import { makeCodexPromptSuggestionSampler } from "../CodexPromptSuggestion.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ServerConfig from "../../config.ts";
@@ -327,6 +331,14 @@ export const CodexDriver: ProviderDriver<
             ),
             compatibility: installation.compatibility,
             skillNamesByCwd,
+            isUsageExhausted: Effect.fn("CodexDriver.isUsageExhausted")(function* (model) {
+              const current = yield* snapshot.getSnapshot;
+              const now = DateTime.toEpochMillis(yield* DateTime.now);
+              return (
+                exhaustedUsageWindow(current, now, model) !== undefined ||
+                exhaustedUsageWindow(current, now, null) !== undefined
+              );
+            }),
           },
         ),
     });
@@ -565,6 +577,29 @@ export const CodexDriver: ProviderDriver<
         Effect.forkScoped,
       );
     }
+    const sampleUsage = yield* CodexSampleUsage.CodexSampleUsage.pipe(
+      Effect.provide(CodexSampleUsage.layer),
+    );
+    const random = yield* SecureRandom.SecureRandom;
+    const suggestionLaunch = {
+      binaryPath: effectiveConfig.binaryPath,
+      homePath: effectiveConfig.homePath,
+      launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+      environment: processEnv,
+    };
+    const samplePromptSuggestion = makeCodexPromptSuggestionSampler({
+      instanceId,
+      getSnapshot: snapshot.getSnapshot,
+      refreshSnapshot: snapshot.refresh,
+      sampleUsage,
+      withClient: (use) =>
+        codexHelper
+          .withClient(suggestionLaunch, use)
+          .pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+      fileSystem,
+      pathService,
+      random,
+    });
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -575,6 +610,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
+      samplePromptSuggestion,
       auth,
       invalidateCaches: codexHelper.invalidateAll,
       // On Windows the idle helper locks the executable the updater must replace.

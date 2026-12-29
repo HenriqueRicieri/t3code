@@ -2530,6 +2530,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     | "compatibility"
     | "models"
     | "skillNamesByCwd"
+    | "isUsageExhausted"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2590,6 +2591,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
 export interface CodexAdapterOptions {
   readonly sampleUsage: CodexSampleUsage.CodexSampleUsage["Service"];
   readonly viewedIdlePolicy?: () => ProviderAdapter.ViewedIdlePolicy;
+  readonly isUsageExhausted?: (model: string) => Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -3336,6 +3338,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ) {
             const source = promptSuggestionSource(context.input, context.lastRecordedSteer);
             if (!canSuggestPrompt(source) || !(yield* promptSuggestionsEnabled)) {
+              return;
+            }
+            if (
+              adapterOptions.isUsageExhausted !== undefined &&
+              (yield* adapterOptions.isUsageExhausted(context.input.modelSelection.model))
+            ) {
               return;
             }
             const response = yield* client.raw.request("thread/sample", {

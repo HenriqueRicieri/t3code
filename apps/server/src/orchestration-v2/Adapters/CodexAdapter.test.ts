@@ -706,6 +706,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly models?: CodexAdapter.CodexAdapterOptions["models"];
     readonly sampleUsage?: CodexAdapter.CodexAdapterOptions["sampleUsage"];
     readonly promptSuggestions?: Effect.Effect<boolean>;
+    readonly isUsageExhausted?: CodexAdapter.CodexAdapterOptions["isUsageExhausted"];
     readonly backgroundCompaction?: Effect.Effect<boolean>;
     readonly attachmentsDir?: string;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
@@ -739,6 +740,9 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
     ...(options.models === undefined ? {} : { models: options.models }),
+    ...(options.isUsageExhausted === undefined
+      ? {}
+      : { isUsageExhausted: options.isUsageExhausted }),
     digest: yield* Digest.Digest,
     fileSystem: yield* FileSystem.FileSystem,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
@@ -2262,6 +2266,26 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         prompt: PROMPT_SUGGESTION_INSTRUCTION,
         turnTrigger: "automation",
       });
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("skips native prompt suggestions when Codex usage limit is exhausted", () =>
+    Effect.gen(function* () {
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "prompt-suggestion-limit-exhausted",
+        promptSuggestions: Effect.succeed(true),
+        isUsageExhausted: () => Effect.succeed(true),
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "thread/sample"
+              ? Effect.succeed({ text: "Should not be requested" })
+              : fallback(),
+        },
+      });
+      yield* thread.turn("Continue the task.");
+      yield* Effect.yieldNow;
+      assert.isEmpty(controller.requests().filter((request) => request.method === "thread/sample"));
+      assert.isEmpty(harness.eventsOf("prompt_suggestion.updated"));
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

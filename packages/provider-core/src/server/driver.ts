@@ -45,6 +45,11 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModelsPending?: boolean;
   };
 
+export interface PromptSuggestionTurn {
+  readonly user: string;
+  readonly assistant: string;
+}
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -79,6 +84,11 @@ export interface ProviderInstance {
   readonly consumeResetCredit?: (
     creditId: string | undefined,
   ) => Effect.Effect<ProviderConsumeResetCreditOutcome, ProviderDriverError>;
+  /** Samples a next-prompt suggestion from recent turns of another thread using this provider. */
+  readonly samplePromptSuggestion?: (input: {
+    readonly cwd: string;
+    readonly turns: ReadonlyArray<PromptSuggestionTurn>;
+  }) => Effect.Effect<string | null>;
   readonly orchestrationAdapter: ProviderAdapter.ProviderAdapter["Service"];
   readonly textGeneration: ProviderTextGeneration;
   /** Its text generation can investigate a checkout read-only, which review guides need. */
