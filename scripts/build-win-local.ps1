@@ -1,6 +1,8 @@
 param(
   [switch]$SkipBuild,
-  [switch]$SkipResourceMonitor
+  [switch]$SkipResourceMonitor,
+  [string]$BuildVersion = "",
+  [string]$UpdateRepository = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,6 +26,9 @@ if (-not (Test-Path $resourceMonitorExe)) {
 
 $env:T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR = "1"
 $env:T3CODE_DESKTOP_UNTRUSTED_BUNDLE = "true"
+if (-not [string]::IsNullOrWhiteSpace($UpdateRepository)) {
+  $env:T3CODE_DESKTOP_UPDATE_REPOSITORY = $UpdateRepository
+}
 
 $buildArgs = @(
   "scripts/build-desktop-artifact.ts",
@@ -31,6 +36,9 @@ $buildArgs = @(
   "--target", "nsis",
   "--arch", "x64"
 )
+if (-not [string]::IsNullOrWhiteSpace($BuildVersion)) {
+  $buildArgs += @("--build-version", $BuildVersion)
+}
 if ($SkipBuild) {
   $buildArgs += "--skip-build"
 }

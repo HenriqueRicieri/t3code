@@ -1,0 +1,354 @@
+name: Fork Windows Nightly Release
+
+on:
+  schedule:
+    # 09:17 UTC (06:17 BRT) daily.
+    - cron: "17 9 * * *"
+  push:
+    branches:
+      - custom
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Build and publish even if upstream and custom SHAs match the latest release"
+        required: false
+        default: false
+        type: boolean
+      skip_upstream_sync:
+        description: "Build custom as-is without merging pingdotgg/t3code main"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: fork-win-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync upstream and plan release
+    if: github.repository == 'HenriqueRicieri/t3code'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      release_target: ${{ steps.plan.outputs.release_target }}
+      origin_custom_sha: ${{ steps.plan.outputs.origin_custom_sha }}
+      upstream_sha: ${{ steps.plan.outputs.upstream_sha }}
+      pushed_sync: ${{ steps.plan.outputs.pushed_sync }}
+      needs_merge_in_build: ${{ steps.plan.outputs.needs_merge_in_build }}
+      merged_sha: ${{ steps.plan.outputs.merged_sha }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release_name: ${{ steps.plan.outputs.release_name }}
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: custom
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Sync upstream/main and compute version
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build == true && 'true' || 'false' }}
+          SKIP_UPSTREAM_SYNC: ${{ inputs.skip_upstream_sync == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ORIGIN_CUSTOM_SHA="$(git rev-parse HEAD)"
+          git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags upstream main
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+
+          LAST_BODY="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.")))] | .[0].body // ""' || true)"
+          LAST_CUSTOM_SHA="$(printf '%s\n' "$LAST_BODY" | sed -nE 's/.*fork-sync: custom=([0-9a-f]+).*/\1/p' | head -n 1 || true)"
+          LAST_UPSTREAM_SHA="$(printf '%s\n' "$LAST_BODY" | sed -nE 's/.*upstream=([0-9a-f]+).*/\1/p' | head -n 1 || true)"
+
+          echo "Current custom: ${ORIGIN_CUSTOM_SHA} (last released: ${LAST_CUSTOM_SHA:-none})"
+          echo "Current upstream/main: ${UPSTREAM_SHA} (last released: ${LAST_UPSTREAM_SHA:-none})"
+
+          if [[ "$FORCE_BUILD" != "true" && "$ORIGIN_CUSTOM_SHA" == "$LAST_CUSTOM_SHA" && ( "$SKIP_UPSTREAM_SYNC" == "true" || "$UPSTREAM_SHA" == "$LAST_UPSTREAM_SHA" ) ]]; then
+            echo "No new commits since the latest nightly release; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PUSHED_SYNC="false"
+          NEEDS_MERGE_IN_BUILD="false"
+          RELEASE_TARGET="$ORIGIN_CUSTOM_SHA"
+          ISSUE_TITLE="Auto-sync conflict with upstream/main"
+
+          find_conflict_issue() {
+            gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --search "in:title $ISSUE_TITLE" \
+              --json number,title \
+              --jq '.[] | select(.title == "Auto-sync conflict with upstream/main") | .number' \
+              | head -n 1 || true
+          }
+
+          if [[ "$SKIP_UPSTREAM_SYNC" != "true" ]]; then
+            if ! git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+              if ! git merge --no-edit -m "chore: sync upstream/main (${UPSTREAM_SHA:0:12})" "$UPSTREAM_SHA"; then
+                CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+                git merge --abort || true
+                RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+                ISSUE_BODY=$(cat <<EOF
+          Automated sync of \`pingdotgg/t3code\` (\`${UPSTREAM_SHA:0:12}\`) into \`custom\` hit merge conflicts.
+
+          Workflow run: ${RUN_URL}
+
+          Conflicting files:
+          \`\`\`
+          ${CONFLICTS:-unknown}
+          \`\`\`
+
+          Resolve locally with:
+          \`\`\`powershell
+          git fetch upstream
+          git merge upstream/main
+          # resolve conflicts, test, and commit
+          git push origin custom
+          \`\`\`
+          EOF
+                )
+                ISSUE_NUMBER="$(find_conflict_issue)"
+                if [[ -n "$ISSUE_NUMBER" ]]; then
+                  gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$ISSUE_BODY"
+                else
+                  gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+                fi
+                echo "::error::Merge conflict while syncing upstream/main (${UPSTREAM_SHA:0:12})."
+                exit 1
+              fi
+
+              OPEN_ISSUE="$(find_conflict_issue)"
+              if [[ -n "$OPEN_ISSUE" ]]; then
+                gh issue close "$OPEN_ISSUE" --repo "$GITHUB_REPOSITORY" --comment "Resolved: upstream/main (${UPSTREAM_SHA:0:12}) merged cleanly into custom."
+              fi
+
+              git push origin "${UPSTREAM_SHA}:refs/heads/main" || echo "::warning::Could not push upstream/main mirror to origin/main."
+              if git push origin HEAD:refs/heads/custom; then
+                PUSHED_SYNC="true"
+                ORIGIN_CUSTOM_SHA="$(git rev-parse HEAD)"
+                RELEASE_TARGET="$ORIGIN_CUSTOM_SHA"
+              else
+                echo "::warning::Could not push merged custom branch (likely because upstream changed .github/workflows without SYNC_PAT). Proceeding to build and release merged code anyway."
+                PUSHED_SYNC="false"
+                NEEDS_MERGE_IN_BUILD="true"
+                RELEASE_TARGET="$ORIGIN_CUSTOM_SHA"
+              fi
+            else
+              echo "custom already contains upstream/main (${UPSTREAM_SHA:0:12})."
+              PUSHED_SYNC="true"
+            fi
+          else
+            echo "Skipping upstream sync as requested."
+          fi
+
+          MERGED_SHA="$(git rev-parse HEAD)"
+          export BUILD_SHA="$MERGED_SHA"
+          node -e '
+            const fs = require("node:fs");
+            const { prereleaseVersion } = require("./.github/scripts/release-version.cjs");
+            const pkg = JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8"));
+            const rel = prereleaseVersion({
+              channel: "nightly",
+              desktopVersion: pkg.version,
+              date: new Date(),
+              runNumber: Number(process.env.GITHUB_RUN_NUMBER),
+              sha: process.env.BUILD_SHA,
+            });
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `version=${rel.version}\n`);
+            fs.appendFileSync(out, `tag=${rel.tag}\n`);
+            fs.appendFileSync(out, `release_name=${rel.name}\n`);
+          '
+
+          {
+            echo "should_build=true"
+            echo "release_target=${RELEASE_TARGET}"
+            echo "origin_custom_sha=${ORIGIN_CUSTOM_SHA}"
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "pushed_sync=${PUSHED_SYNC}"
+            echo "needs_merge_in_build=${NEEDS_MERGE_IN_BUILD}"
+            echo "merged_sha=${MERGED_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+  build_and_release:
+    name: Build Windows x64 and publish release
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync.outputs.release_target }}
+          fetch-depth: ${{ needs.sync.outputs.needs_merge_in_build == 'true' && 0 || 1 }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Apply upstream/main merge for build
+        if: needs.sync.outputs.needs_merge_in_build == 'true'
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags https://github.com/pingdotgg/t3code.git "$UPSTREAM_SHA"
+          git merge --no-edit -m "chore: sync upstream/main" FETCH_HEAD
+
+      - name: Cache resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/resource-monitor/target/x86_64-pc-windows-msvc/release/t3-resource-monitor.exe
+          key: fork-resource-monitor-win-x64-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Setup Vite+ and workspace dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Align package versions for build
+        shell: bash
+        env:
+          VERSION: ${{ needs.sync.outputs.version }}
+        run: node scripts/update-release-package-versions.ts "$VERSION"
+
+      - name: Build Windows x64 NSIS installer
+        shell: bash
+        env:
+          VERSION: ${{ needs.sync.outputs.version }}
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "1"
+          T3CODE_DESKTOP_UNTRUSTED_BUNDLE: "true"
+        run: |
+          set -euo pipefail
+          node scripts/build-desktop-artifact.ts \
+            --platform win \
+            --target nsis \
+            --arch x64 \
+            --build-version "$VERSION" \
+            --verbose
+
+      - name: Verify installer and updater manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXE="release/T3-Code-${VERSION}-x64.exe"
+          BLOCKMAP="release/T3-Code-${VERSION}-x64.exe.blockmap"
+          MANIFEST="release/nightly.yml"
+          test -f "$EXE"
+          test -f "$BLOCKMAP"
+          test -f "$MANIFEST"
+          echo "=== nightly.yml ==="
+          cat "$MANIFEST"
+          grep -q "T3-Code-${VERSION}-x64.exe" "$MANIFEST"
+          grep -q "sha512:" "$MANIFEST"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.sync.outputs.version }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          RELEASE_NAME: ${{ needs.sync.outputs.release_name }}
+          RELEASE_TARGET: ${{ needs.sync.outputs.release_target }}
+          ORIGIN_CUSTOM_SHA: ${{ needs.sync.outputs.origin_custom_sha }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+          PUSHED_SYNC: ${{ needs.sync.outputs.pushed_sync }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Automated Windows x64 nightly build from fork \`${GITHUB_REPOSITORY}\` (branch \`custom\`).
+
+          - Version: \`${VERSION}\`
+          - Branch commit: \`${ORIGIN_CUSTOM_SHA:0:12}\`
+          - Upstream main commit: \`${UPSTREAM_SHA:0:12}\`
+          - Built tree commit: \`${MERGED_SHA:0:12}\`
+          EOF
+
+          if [[ "$PUSHED_SYNC" != "true" ]]; then
+            cat >> release-notes.md <<EOF
+
+          Note: the merged \`custom\` branch was not pushed back to GitHub (likely because upstream changed \`.github/workflows\` and no \`SYNC_PAT\` secret is configured). This installer includes the merged upstream commits.
+          EOF
+          fi
+
+          cat >> release-notes.md <<EOF
+
+          <!-- fork-sync: custom=${ORIGIN_CUSTOM_SHA} upstream=${UPSTREAM_SHA} -->
+          EOF
+
+          gh release create "$TAG" \
+            --target "$RELEASE_TARGET" \
+            --title "$RELEASE_NAME" \
+            --notes-file release-notes.md \
+            --draft \
+            --prerelease \
+            --latest=false
+
+          gh release upload "$TAG" \
+            "release/T3-Code-${VERSION}-x64.exe" \
+            "release/T3-Code-${VERSION}-x64.exe.blockmap" \
+            "release/nightly.yml" \
+            --clobber
+
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
+
+      - name: Update nightly feed pointer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '{tag_name, name, body}' > nightly.json
+          gh release view update-feed > /dev/null 2>&1 || \
+            gh release create update-feed --prerelease --latest=false --title "Update feed" \
+              --notes "Desktop updater pointer for the newest fork nightly build. Do not delete."
+          gh release upload update-feed nightly.json --clobber
+          gh release edit update-feed --draft=false --prerelease --latest=false
